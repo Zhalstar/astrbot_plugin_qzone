@@ -1,52 +1,60 @@
-import re
 import time
-from typing import Any
+from collections.abc import Sequence
+
+from aiocqhttp import CQHttp
 
 from astrbot.api import logger
-from astrbot.core.platform.sources.aiocqhttp.aiocqhttp_message_event import (
-    AiocqhttpMessageEvent,
-)
 
-from .db import PostDB
+from .api import create_qzone_backend
+from .config import PluginConfig
 from .llm_action import LLMAction
 from .model import Comment, Post
-from .qzone import QzoneAPI, QzoneParser, QzoneSession
-from .qzone.constants import (
-    HTTP_STATUS_FORBIDDEN,
-    QZONE_CODE_LOGIN_EXPIRED,
-    QZONE_CODE_PERMISSION_DENIED,
-    QZONE_CODE_PERMISSION_DENIED_LEGACY,
-    QZONE_CODE_UNKNOWN,
-    QZONE_INTERNAL_HTTP_STATUS_KEY,
-    QZONE_INTERNAL_META_KEY,
-    QZONE_MSG_EMPTY_RESPONSE,
-    QZONE_MSG_INVALID_RESPONSE,
-    QZONE_MSG_JSON_PARSE_ERROR,
-    QZONE_MSG_NON_OBJECT_RESPONSE,
-    QZONE_MSG_PERMISSION_DENIED,
-)
 
 
-class PostService:
-    """
-    Application Service 层
-    """
+class QzoneService:
+    """Coordinate QQ Space operations across the plugin's entry points."""
 
-    def __init__(
-        self,
-        qzone: QzoneAPI,
-        session: QzoneSession,
-        db: PostDB,
-        llm: LLMAction,
-    ):
-        self.qzone = qzone
-        self.session = session
-        self.db = db
+    def __init__(self, config: PluginConfig, llm: LLMAction):
+        self.cfg = config
+        self.backend = create_qzone_backend(config)
         self.llm = llm
+        self._recent_comments: dict[tuple[int, str], None] = {}
+        self._commenting: set[tuple[int, str]] = set()
 
-    # ============================================================
-    # 业务接口
-    # ============================================================
+    def bind_client(self, client: CQHttp) -> None:
+        """Use the supplied OneBot client when no client has been selected.
+
+        Args:
+            client: Client associated with the current request.
+        """
+        if self.cfg.client is None:
+            self.cfg.client = client
+
+    async def close(self) -> None:
+        """Release the backend's resources."""
+        await self.backend.close()
+
+    async def get_uin(self) -> int:
+        return await self.backend.get_uin()
+
+    async def get_account(self) -> tuple[int, str]:
+        """Get the current QQ Space account.
+
+        Returns:
+            The QQ number and nickname of the signed-in account.
+        """
+        return await self.get_uin(), await self.backend.get_nickname()
+
+    async def get_post_detail(self, post: Post) -> Post:
+        """Fetch a post and its available comments.
+
+        Args:
+            post: Reference to the post to load.
+
+        Returns:
+            The current post details.
+        """
+        return await self.backend.post_detail(post)
 
     async def query_feeds(
         self,
@@ -57,317 +65,238 @@ class PostService:
         with_detail: bool = False,
         no_self: bool = False,
         no_commented: bool = False,
+        lookahead: int = 0,
     ) -> list[Post]:
-        if target_id:
-            resp = await self.qzone.get_feeds(target_id, pos=pos, num=num)
-            if not resp.ok:
-                raise RuntimeError(self._map_feed_error(resp, target_id=target_id))
-            msglist = resp.data.get("msglist") or []
-            if not msglist:
-                logger.info(f"QQ {target_id} 暂无可见说说（非错误，返回空列表）")
-                return []
-            posts: list[Post] = QzoneParser.parse_feeds(msglist)
+        """Read posts at the requested positions, with optional lookahead.
 
-        else:
-            resp = await self.qzone.get_recent_feeds()
-            if not resp.ok:
-                raise RuntimeError(self._map_feed_error(resp))
-            posts: list[Post] = QzoneParser.parse_recent_feeds(resp.data)[
-                pos : pos + num
-            ]
-            if not posts:
-                raise RuntimeError("动态流暂无可见说说")
+        Args:
+            target_id: QQ account to query, or None for the dynamic feed.
+            pos: Zero-based start position.
+            num: Number of usable posts requested.
+            with_detail: Whether to load full post details.
+            no_self: Whether to skip posts by the signed-in account.
+            no_commented: Whether to skip posts already commented on by the account.
+            lookahead: Maximum number of extra positions to try after the range.
 
-        if no_self:
-            uin = await self.session.get_uin()
-            posts = [p for p in posts if p.uin != uin]
+        Returns:
+            Usable posts in feed order.
 
-        if with_detail:
-            posts = await self._fill_post_detail(posts)
-            if not posts:
-                raise RuntimeError("获取详情后无有效说说")
-
-        if no_commented:
-            posts = await self._filter_not_commented(posts)
-
-        for post in posts:
-            await self.db.save(post)
-
-        return posts
-
-    @staticmethod
-    def _contains_any(text: str, keywords: tuple[str, ...]) -> bool:
-        return any(k in text for k in keywords)
-
-    def _map_feed_error(self, resp, *, target_id: str | None = None) -> str:
-        message = str(resp.message or "").strip()
-        lower_message = message.lower()
-        code = resp.code
-        http_status = self._extract_http_status(resp.raw)
-
-        permission_keywords = (
-            "无权限",
-            "权限",
-            "私密",
-            "不可见",
-            "拒绝访问",
-            "受限",
-            "forbidden",
-            QZONE_MSG_PERMISSION_DENIED,
-            "access denied",
-        )
-        login_keywords = ("登录", "失效", "skey", "g_tk", "cookie", "expired")
-
-        if code == QZONE_CODE_LOGIN_EXPIRED or self._contains_any(
-            lower_message, login_keywords
-        ):
-            return "登录状态失效，请重新登录后重试"
-
-        if (
-            code in (QZONE_CODE_PERMISSION_DENIED, QZONE_CODE_PERMISSION_DENIED_LEGACY)
-            or http_status == HTTP_STATUS_FORBIDDEN
-            or self._contains_any(lower_message, permission_keywords)
-        ):
+        Raises:
+            RuntimeError: If a feed request fails, or a query without lookahead
+                finds an empty dynamic feed or no valid details.
+        """
+        matched: dict[str, Post] = {}
+        for attempt in range(lookahead + 1):
+            offset = pos if attempt == 0 else pos + num + attempt - 1
+            count = num if attempt == 0 else 1
             if target_id:
-                return f"无权限查看 QQ {target_id} 的说说"
-            return "无权限访问动态流"
-
-        if code == QZONE_CODE_UNKNOWN and message == QZONE_MSG_EMPTY_RESPONSE:
-            if target_id:
-                return f"无权限查看 QQ {target_id} 的说说（接口返回空响应）"
-            return "动态接口返回空响应，请稍后重试"
-
-        if code == QZONE_CODE_UNKNOWN and message in (
-            QZONE_MSG_INVALID_RESPONSE,
-            QZONE_MSG_JSON_PARSE_ERROR,
-            QZONE_MSG_NON_OBJECT_RESPONSE,
-        ):
-            return "接口响应格式异常，请稍后重试"
-
-        if message:
-            return f"查询说说失败：{message}"
-        return f"查询说说失败：code={code}"
-
-    @staticmethod
-    def _extract_http_status(raw: dict[str, Any]) -> int | None:
-        meta = raw.get(QZONE_INTERNAL_META_KEY)
-        if not isinstance(meta, dict):
-            return None
-        status = meta.get(QZONE_INTERNAL_HTTP_STATUS_KEY)
-        return status if isinstance(status, int) else None
+                posts = await self.backend.list_posts(target_id, offset, count)
+            else:
+                posts = await self.backend.list_recent_posts(offset, count)
+                if not posts and not lookahead:
+                    raise RuntimeError("动态流暂无可见说说")
+            if not posts:
+                continue
+            if lookahead:
+                posts = [post for post in posts if post.reference]
+            if no_self:
+                uin = await self.get_uin()
+                posts = [post for post in posts if post.uin != uin]
+            if with_detail:
+                posts = await self._fill_post_detail(posts)
+                if not posts and not lookahead:
+                    raise RuntimeError("获取详情后无有效说说")
+            if no_commented:
+                posts = await self._filter_not_commented(posts, with_detail=with_detail)
+            if not lookahead:
+                return posts
+            for post in posts:
+                matched.setdefault(post.reference, post)
+            if len(matched) >= num:
+                break
+        return list(matched.values())[:num]
 
     @staticmethod
     def _has_comment_from_uin(post: Post, uin: int) -> bool:
         return any(comment.uin == uin for comment in post.comments)
 
-    async def _has_saved_self_comment(self, post: Post, uin: int) -> bool:
-        if not post.tid:
-            return False
-        saved_post = await self.db.get(post.tid, key="tid")
-        return bool(saved_post and self._has_comment_from_uin(saved_post, uin))
-
     async def _fill_post_detail(self, posts: list[Post]) -> list[Post]:
         result: list[Post] = []
 
         for post in posts:
-            resp = await self.qzone.get_detail(post)
-            if not resp.ok or not resp.data:
-                logger.warning(f"获取详情失败：{resp.data}")
-                continue
-
-            parsed = QzoneParser.parse_feeds([resp.data])
-            if not parsed:
-                logger.warning(f"解析详情失败：{resp.data}")
-                continue
-
-            result.append(parsed[0])
+            try:
+                result.append(await self.get_post_detail(post))
+            except RuntimeError as exc:
+                logger.warning(
+                    "Could not fetch QQ Space post %s: %s", post.reference, exc
+                )
 
         return result
 
-    async def _filter_not_commented(self, posts: list[Post]) -> list[Post]:
-        result: list[Post] = []
-        uin = await self.session.get_uin()
-
-        for post in posts:
-            if self._has_comment_from_uin(post, uin):
-                continue
-            if await self._has_saved_self_comment(post, uin):
-                continue
-
-            # 如果已经有 comments，说明是 detail post
-            if not post.comments:
-                resp = await self.qzone.get_detail(post)
-                if not resp.ok or not resp.data:
-                    continue
-                parsed = QzoneParser.parse_feeds([resp.data])
-                if not parsed:
-                    continue
-                post = parsed[0]
-
-            if self._has_comment_from_uin(post, uin):
-                continue
-
-            result.append(post)
-
-        return result
-
-    # ==================== 对外接口 ========================
+    async def _filter_not_commented(
+        self, posts: list[Post], *, with_detail: bool
+    ) -> list[Post]:
+        uin = await self.get_uin()
+        candidates = [
+            post
+            for post in posts
+            if post.reference
+            and (uin, post.reference) not in self._recent_comments
+            and (uin, post.reference) not in self._commenting
+            and not self._has_comment_from_uin(post, uin)
+        ]
+        # Feed previews can omit earlier comments even when the preview is nonempty.
+        if not with_detail:
+            candidates = await self._fill_post_detail(candidates)
+        return [
+            post for post in candidates if not self._has_comment_from_uin(post, uin)
+        ]
 
     async def view_visitor(self) -> str:
         """查看访客"""
-        resp = await self.qzone.get_visitor()
-        if not resp.ok:
-            raise RuntimeError(f"获取访客异常：{resp.data}")
-        if not resp.data:
-            raise RuntimeError("无访客记录")
-        return QzoneParser.parse_visitors(resp.data)
+        return await self.backend.list_visitors()
 
-    async def like_posts(self, post: Post):
+    async def like_post(self, post: Post) -> None:
         """点赞帖子"""
         if not post.tid:
             raise ValueError("帖子 tid 为空")
-        resp = await self.qzone.like(post)
+        resp = await self.backend.like(post)
         if not resp.ok:
             raise RuntimeError(resp.message or "点赞失败")
         logger.info(f"已点赞 → {post.name}")
 
-    async def comment_posts(
-        self, post: Post, event: AiocqhttpMessageEvent | None = None
-    ):
-        """评论帖子"""
-        if not post.tid:
-            raise ValueError("帖子 tid 为空")
+    async def comment_post(
+        self,
+        post: Post,
+        *,
+        content: str | None = None,
+        umo: str | None = None,
+        once: bool = False,
+        like: bool | None = None,
+    ) -> tuple[Comment, bool] | None:
+        """Send a supplied or AI-generated comment, optionally followed by a like.
 
-        content = await self.llm.generate_comment(post, event=event)
-        if not content:
-            raise ValueError("生成评论内容为空")
+        Args:
+            post: Post to comment on.
+            content: Manual comment text. None requests AI generation.
+            umo: Optional session identifier used to select the provider and persona.
+            once: Skip a post already commented on by this account.
+            like: Override the configured like behavior for deduplicated comments.
 
-        resp = await self.qzone.comment(post, content)
-        if not resp.ok:
-            raise RuntimeError(resp.message or "评论失败")
+        Returns:
+            The new comment and whether it was followed by a like, or None if skipped.
 
-        uin = await self.session.get_uin()
-        name = await self.session.get_nickname()
-        post.comments.append(
-            Comment(
+        Raises:
+            ValueError: If the post has no remote reference or generation is empty.
+            RuntimeError: If QQ Space refuses the comment.
+        """
+        if not post.reference:
+            raise ValueError("缺少说说编号")
+
+        uin = await self.get_uin()
+        key = (uin, post.reference)
+        if key in self._commenting or (
+            once
+            and (key in self._recent_comments or self._has_comment_from_uin(post, uin))
+        ):
+            return None
+
+        self._commenting.add(key)
+        try:
+            manual = content is not None
+            if content is None:
+                content = await self.llm.generate_comment(post, umo=umo)
+            if not content or not content.strip():
+                raise ValueError("评论内容不能为空" if manual else "生成评论内容为空")
+
+            name = await self.backend.get_nickname()
+            resp = await self.backend.comment(post, content)
+            if not resp.ok:
+                raise RuntimeError(resp.message or "评论失败")
+
+            self._recent_comments.pop(key, None)
+            self._recent_comments[key] = None
+            if len(self._recent_comments) > 1024:
+                del self._recent_comments[next(iter(self._recent_comments))]
+            comment_id = resp.data.get("tid")
+            comment = Comment(
                 uin=uin,
                 nickname=name,
                 content=content,
                 create_time=int(time.time()),
-                tid=0,
-                parent_tid=None,
+                tid=comment_id if comment_id != "" else None,
             )
-        )
-        await self.db.save(post)
-        logger.info(f"评论 → {post.name}")
+            post.comments.append(comment)
+            logger.info("Commented on QQ Space post %s", post.reference)
+            liked = (
+                like
+                if like is not None
+                else once and self.cfg.comment.like_when_comment
+            )
+            if liked:
+                await self.like_post(post)
+            return comment, liked
+        finally:
+            self._commenting.remove(key)
 
-    @staticmethod
-    def _comment_key(comment: Comment) -> tuple[int, str]:
-        """评论匹配键：作者 + 去掉空白后的正文（HTML 与详情接口的正文空白不一致）"""
-        return comment.uin, re.sub(r"\s+", "", comment.content)
-
-    async def _refresh_comments(self, post: Post) -> None:
-        """用详情接口刷新评论树，确保评论 tid 是服务端真实 ID。
-
-        动态流 HTML 里的 data-tid 往往只是楼层号（1、2、3…），
-        直接拿它当 commentId 去回复，QQ 侧会忽略并退化成一条普通评论，
-        表现就是“只能在说说底下发评论、没法精确回复”。
-        """
-        if not post.tid:
-            return
-        resp = await self.qzone.get_detail(post)
-        if not resp.ok or not resp.data:
-            logger.debug(f"刷新评论失败：{resp.message}")
-            return
-        parsed = QzoneParser.parse_feeds([resp.data])
-        if not parsed or not parsed[0].comments:
-            return
-        post.comments = parsed[0].comments
-
-    async def reply_comment(
+    async def reply_to_comment(
         self,
         post: Post,
-        index: int,
-        event: AiocqhttpMessageEvent | None = None,
-    ):
-        """回复评论（自动排除自己的评论）"""
+        comment: Comment,
+        *,
+        content: str | None = None,
+        umo: str | None = None,
+    ) -> Comment:
+        """Reply to a selected comment and append the reply under its root.
 
-        if not post.tid:
-            raise ValueError("帖子 tid 为空")
+        Args:
+            post: Post containing the reply target and parent comment.
+            comment: Comment that will receive the reply.
+            content: Manual reply text. None requests AI generation.
+            umo: Optional session identifier used to select the provider and persona.
 
-        uin = await self.session.get_uin()
+        Returns:
+            The new reply with the remote ID when available.
 
-        # 排除自己的评论
-        other_comments = [c for c in post.comments if c.uin != uin]
-        n = len(other_comments)
-
-        if n == 0:
-            raise ValueError("没有可回复的评论")
-
-        # 校验索引（基于过滤后的列表）
-        if not (-n <= index < n):
-            raise ValueError(f"索引越界, 当前仅有 {n} 条可回复评论")
-
-        target = other_comments[index]
-        target_key = self._comment_key(target)
-        # 同一作者可能发过多条正文相同的评论，只按“作者 + 正文”匹配会全部
-        # 命中第一条。这里记下目标在旧评论树里是第几次出现，刷新后按同样
-        # 次序取回，避免把回复发到另一条同名评论上。
-        target_pos = next(
-            (i for i, c in enumerate(post.comments) if c is target),
-            len(post.comments),
-        )
-        occurrence = sum(
-            1 for c in post.comments[:target_pos] if self._comment_key(c) == target_key
-        )
-
-        # 先用详情接口刷新评论树，拿服务端真实评论 ID；
-        # 刷新后按“作者 + 正文”找回同一条评论，避免索引错位。
-        await self._refresh_comments(post)
-        candidates = [c for c in post.comments if self._comment_key(c) == target_key]
-        if candidates:
-            comment = candidates[occurrence] if occurrence < len(candidates) else candidates[0]
-        else:
-            comment = target
-        if not comment.tid:
+        Raises:
+            ValueError: If the post, comment, or reply content is invalid.
+            RuntimeError: If the backend rejects the reply.
+        """
+        if not post.reference:
+            raise ValueError("缺少说说编号")
+        if comment.tid is None:
             raise ValueError("该评论缺少服务端评论 ID，无法精确回复")
+        manual = content is not None
+        if content is None:
+            content = await self.llm.generate_reply(post, comment, umo=umo)
+        if not content or not content.strip():
+            raise ValueError("回复内容不能为空" if manual else "生成回复内容为空")
 
-        # 生成回复
-        content = await self.llm.generate_reply(post, comment, event=event)
-        if not content:
-            raise ValueError("生成回复内容为空")
-
-        # 楼中楼回复：QQ 空间只有两级评论，回复楼中楼实际是在其主评论下
-        # 再发一条 @对方的楼中楼，commentId 必须用主评论的 tid。
+        # QQ Space attaches replies to the root comment and mentions a nested target.
         reply_target = comment
         reply_uin = None
         reply_nick = None
         target_comment_uin = None
-        if comment.parent_tid:
+        if comment.parent_tid is not None:
             main = next(
                 (
                     c
                     for c in post.comments
-                    if not c.parent_tid and str(c.tid) == str(comment.parent_tid)
+                    if c.parent_tid is None
+                    and str(c.tid) == str(comment.parent_tid)
+                    and (comment.parent_uin is None or c.uin == comment.parent_uin)
                 ),
                 None,
             )
             if main is None:
                 raise ValueError("未找到该楼中楼所属的主评论")
-            reply_target = Comment(
-                uin=comment.uin,
-                nickname=comment.nickname,
-                content=comment.content,
-                create_time=comment.create_time,
-                tid=main.tid,
-                parent_tid=None,
-            )
+            reply_target = main
             reply_uin = comment.uin
             reply_nick = comment.nickname
             target_comment_uin = main.uin
 
-        # 发回复
-        resp = await self.qzone.reply(
+        uin, name = await self.get_account()
+        resp = await self.backend.reply(
             post,
             reply_target,
             content,
@@ -376,63 +305,106 @@ class PostService:
             comment_uin=target_comment_uin,
         )
         if not resp.ok:
-            raise RuntimeError(resp.message)
+            raise RuntimeError(resp.message or "回复失败")
 
-        # 本地回填
-        name = await self.session.get_nickname()
-        post.comments.append(
-            Comment(
-                uin=uin,
-                nickname=name,
-                content=content,
-                create_time=int(time.time()),
-                parent_tid=reply_target.tid,
-            )
+        # The web backend can return the new ID in a nested response.
+        inner = resp.data.get("data")
+        reply_id = inner.get("tid") if isinstance(inner, dict) else None
+        if reply_id in (None, ""):
+            reply_id = resp.data.get("tid")
+        reply = Comment(
+            uin=uin,
+            nickname=name,
+            content=content,
+            create_time=int(time.time()),
+            tid=reply_id if reply_id != "" else None,
+            parent_tid=reply_target.tid,
+            parent_uin=reply_target.uin,
         )
-        await self.db.save(post)
+        post.comments.append(reply)
+        return reply
+
+    async def generate_and_publish(
+        self,
+        *,
+        group_id: str = "",
+        topic: str | None = None,
+        images: Sequence[str | bytes] | None = None,
+        umo: str | None = None,
+    ) -> Post:
+        """Generate post text from the selected conversation and publish it.
+
+        Args:
+            group_id: Group whose conversation is used for generation.
+            topic: Optional subject for the generated text.
+            images: Images to publish with the generated text.
+            umo: Optional session identifier used to select the provider and persona.
+
+        Returns:
+            The published post.
+
+        Raises:
+            ValueError: If generation produced no text and no images were supplied.
+        """
+        text = await self.llm.generate_post(group_id=group_id, topic=topic, umo=umo)
+        if not text and not images:
+            raise ValueError("说说生成失败")
+        return await self.publish_post(text=text, images=images)
 
     async def publish_post(
         self,
         *,
-        post: Post | None = None,
         text: str | None = None,
-        images: list | None = None,
+        images: Sequence[str | bytes] | None = None,
     ) -> Post:
-        """发表帖子（支持 Post / text / images，但不能为空）"""
+        """Publish text, images, or both through QQ Space.
 
-        # 参数校验
-        if post is None and not text and not images:
-            raise ValueError("post、text、images 不能同时为空")
+        Args:
+            text: Text to publish.
+            images: Images to publish with the post.
 
-        # 如果没传 post，就自动构造一个
-        if post is None:
-            uin = await self.session.get_uin()
-            name = await self.session.get_nickname()
-            post = Post(
-                uin=uin,
-                name=name,
-                text=text or "",
-                images=images or [],
-            )
+        Returns:
+            The published post with its remote ID when available.
 
-        # 发布
-        resp = await self.qzone.publish(post)
+        Raises:
+            ValueError: If both text and images are missing.
+            RuntimeError: If QQ Space rejects the post.
+        """
+        if not text and not images:
+            raise ValueError("请提供说说正文或图片")
+
+        uin, name = await self.get_account()
+        post = Post(
+            uin=uin,
+            name=name,
+            text=text or "",
+            images=[image for image in images or () if isinstance(image, str)],
+        )
+
+        resp = await self.backend.publish(post, images=images)
         if not resp.ok:
-            raise RuntimeError(f"发布说说失败：{resp.data}")
+            raise RuntimeError(resp.message or "发布说说失败")
 
-        # 回填发布结果
-        post.tid = resp.data.get("tid")
-        post.status = "approved"
+        # Keep the remote ID for subsequent commands.
+        tid = resp.data.get("tid")
+        post.tid = str(tid) if tid else None
         post.create_time = resp.data.get("now", post.create_time)
-
-        # 持久化
-        await self.db.save(post)
         return post
 
-    async def delete_post(self, post: Post):
-        """删除帖子"""
+    async def delete_post(self, post: Post) -> None:
+        """Delete a post owned by the signed-in account.
+
+        Args:
+            post: Post to delete.
+
+        Raises:
+            ValueError: If the post lacks an ID or belongs to another account.
+            RuntimeError: If the backend rejects deletion.
+        """
         if not post.tid:
             raise ValueError("帖子 tid 为空")
-        await self.qzone.delete(post.tid)
-        if post.id:
-            await self.db.delete(post.id)
+        if post.uin != await self.get_uin():
+            raise ValueError("只能删除自己发布的说说")
+        resp = await self.backend.delete(post.tid)
+        if not resp.ok:
+            raise RuntimeError(resp.message or "删除说说失败")

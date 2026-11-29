@@ -1,3 +1,3 @@
-from .builtin_renderer import BuiltinQzoneCardRenderer
+from .qzone_renderer import QzoneCardRenderer
 
-__all__ = ["BuiltinQzoneCardRenderer"]
+__all__ = ["QzoneCardRenderer"]

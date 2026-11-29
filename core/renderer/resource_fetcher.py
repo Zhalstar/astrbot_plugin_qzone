@@ -9,63 +9,10 @@ from urllib.parse import unquote, urlparse
 
 import aiofiles
 import aiohttp
-import httpx
 
 from astrbot.api import logger
 
 from ..config import PluginConfig
-
-
-def _avatar_urls(user_id: str) -> list[str]:
-    return [
-        f"https://q4.qlogo.cn/headimg_dl?dst_uin={user_id}&spec=640",
-        f"https://thirdqq.qlogo.cn/g?b=qq&nk={user_id}&s=640",
-    ]
-
-
-async def get_avatar(user_id: str) -> bytes | None:
-    """获取头像"""
-    timeout = aiohttp.ClientTimeout(total=25, connect=10, sock_connect=10, sock_read=20)
-    headers = {
-        "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) "
-            "Chrome/136.0.0.0 Safari/537.36"
-        ),
-        "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
-    }
-
-    for avatar_url in _avatar_urls(user_id):
-        try:
-            connector = aiohttp.TCPConnector(family=socket.AF_INET, ttl_dns_cache=300)
-            async with aiohttp.ClientSession(
-                timeout=timeout,
-                connector=connector,
-                headers=headers,
-                trust_env=True,
-            ) as session:
-                async with session.get(avatar_url, allow_redirects=True) as response:
-                    response.raise_for_status()
-                    return await response.read()
-        except Exception as exc:
-            logger.warning(f"头像下载重试候选失败: {avatar_url} -> {exc}")
-
-    try:
-        async with httpx.AsyncClient(
-            timeout=25,
-            follow_redirects=True,
-            headers=headers,
-            trust_env=True,
-        ) as client:
-            for avatar_url in _avatar_urls(user_id):
-                response = await client.get(avatar_url)
-                response.raise_for_status()
-                return response.content
-    except Exception as exc:
-        logger.error(f"下载头像失败: {exc}")
-        return None
-
-    return None
 
 
 class ResourceFetcher:
@@ -110,11 +57,25 @@ class ResourceFetcher:
         *,
         prefix: str,
         suffix: str = ".bin",
+        cache_key: str | None = None,
     ) -> Path | None:
+        """Cache a resource locally.
+
+        Args:
+            url: Local path or HTTP(S) URL to read.
+            prefix: Cache filename prefix.
+            suffix: Cache filename suffix.
+            cache_key: Stable resource identifier, defaulting to the URL or path.
+
+        Returns:
+            The cached path, or None if the resource could not be read.
+        """
         if not url:
             return None
 
-        cache_path = self._cache_path(prefix=prefix, key=url, suffix=suffix)
+        cache_path = self._cache_path(
+            prefix=prefix, key=cache_key or url, suffix=suffix
+        )
         if self._is_cache_valid(cache_path):
             return cache_path
 
@@ -127,18 +88,20 @@ class ResourceFetcher:
         return cache_path
 
     async def fetch_avatar_to_cache(self, user_id: int | str) -> Path | None:
-        user_id_str = str(user_id)
-        cache_path = self._cache_path(prefix="avatar", key=user_id_str, suffix=".jpg")
-        if self._is_cache_valid(cache_path):
-            return cache_path
+        """Fetch a QQ avatar using the user's QQ number as its cache key.
 
-        content = await get_avatar(user_id_str)
-        if content is None:
-            return None
+        Args:
+            user_id: QQ number of the avatar owner.
 
-        async with aiofiles.open(cache_path, "wb") as file:
-            await file.write(content)
-        return cache_path
+        Returns:
+            The cached avatar path, or None if the avatar could not be downloaded.
+        """
+        return await self.fetch_url_to_cache(
+            f"https://q4.qlogo.cn/headimg_dl?dst_uin={user_id}&spec=640",
+            prefix="avatar",
+            suffix=".jpg",
+            cache_key=str(user_id),
+        )
 
     def _cache_path(self, *, prefix: str, key: str, suffix: str) -> Path:
         digest = hashlib.blake2b(key.encode("utf-8"), digest_size=8).hexdigest()
@@ -155,7 +118,9 @@ class ResourceFetcher:
             return None
 
         parsed = urlparse(source)
-        if parsed.scheme == "file":
+        if Path(source).is_absolute():
+            local_path = Path(source)
+        elif parsed.scheme == "file":
             local_path = Path(unquote(parsed.path))
         elif parsed.scheme == "":
             local_path = Path(source)
@@ -182,28 +147,20 @@ class ResourceFetcher:
                 await asyncio.sleep(delay)
 
             try:
-                content = await self._download_with_aiohttp(url)
-                if content is not None:
-                    return content
+                return await self._download_with_aiohttp(url)
             except Exception as exc:
-                errors.append(f"aiohttp: {exc}")
-
-        try:
-            content = await self._download_with_httpx(url)
-            if content is not None:
-                return content
-        except Exception as exc:
-            errors.append(f"httpx: {exc}")
+                errors.append(str(exc))
 
         logger.error(f"下载资源失败: {url} -> {' | '.join(errors)}")
         return None
 
     async def _download_with_aiohttp(self, url: str) -> bytes:
+        request_timeout = self.cfg.connection.timeout
         timeout = aiohttp.ClientTimeout(
-            total=max(self.cfg.timeout, 25),
-            connect=min(max(self.cfg.timeout, 10), 15),
-            sock_connect=min(max(self.cfg.timeout, 10), 15),
-            sock_read=max(self.cfg.timeout, 20),
+            total=max(request_timeout, 25),
+            connect=min(max(request_timeout, 10), 15),
+            sock_connect=min(max(request_timeout, 10), 15),
+            sock_read=max(request_timeout, 20),
         )
         connector = aiohttp.TCPConnector(family=socket.AF_INET, ttl_dns_cache=300)
         async with aiohttp.ClientSession(
@@ -215,14 +172,3 @@ class ResourceFetcher:
             async with session.get(url, allow_redirects=True) as response:
                 response.raise_for_status()
                 return await response.read()
-
-    async def _download_with_httpx(self, url: str) -> bytes:
-        async with httpx.AsyncClient(
-            timeout=max(self.cfg.timeout, 25),
-            follow_redirects=True,
-            headers=self._headers,
-            trust_env=True,
-        ) as client:
-            response = await client.get(url)
-            response.raise_for_status()
-            return response.content

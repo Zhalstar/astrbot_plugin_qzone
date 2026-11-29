@@ -1,3 +1,4 @@
+import re
 from typing import Union
 
 import aiohttp
@@ -15,7 +16,7 @@ BytesOrStr = Union[str, bytes]  # noqa: UP007
 def get_ats(event: AiocqhttpMessageEvent) -> list[str]:
     """获取被at者们的id列表,(@增强版)"""
     ats = [str(seg.qq) for seg in event.get_messages()[1:] if isinstance(seg, At)]
-    for arg in event.message_str.split(" "):
+    for arg in event.message_str.split():
         if arg.startswith("@") and arg[1:].isdigit():
             ats.append(arg[1:])
     return ats
@@ -44,41 +45,38 @@ def resolve_target_id(
     return event.get_sender_id() if get_sender else event.get_self_id()
 
 
-def parse_range(event: AstrMessageEvent) -> tuple[int, int]:
+def parse_range(
+    event: AstrMessageEvent, *, has_target: bool, default_count: int = 1
+) -> tuple[int, int]:
+    """Parse the optional one-based post index or inclusive range.
+
+    Args:
+        event: Event containing the command and arguments.
+        has_target: Whether the command contains a recognized QQ mention.
+        default_count: Number of posts to request when no position is supplied.
+
+    Returns:
+        Zero-based offset and requested count.
+
+    Raises:
+        ValueError: If the index or range is invalid.
     """
-    解析范围参数，返回 (offset, limit)
-
-    用户输入：
-    - n        → 第 n 条
-    - s~e      → 第 s 到 e 条
-    - 其它 / 无 → 第 1 条
-    """
-    parts = event.message_str.strip().split()
-    if not parts:
-        return 0, 1
-
-    end = parts[-1]
-
-    # 范围：s~e
-    if "~" in end:
-        try:
-            s, e = end.split("~", 1)
-            s_i = int(s)
-            e_i = int(e)
-            if s_i <= 0 or e_i < s_i:
-                raise ValueError
-            return s_i - 1, e_i - s_i + 1
-        except ValueError:
-            return 0, 1
-
-    # 单个数字：n
-    try:
-        n = int(end)
-        if n <= 0:
-            raise ValueError
-        return n - 1, 1
-    except ValueError:
-        return 0, 1
+    parts = event.message_str.split(maxsplit=1)
+    argument = parts[1].strip() if len(parts) == 2 else ""
+    if has_target:
+        # Aiocqhttp includes mentions as @nickname(QQ) in the command text.
+        argument = re.sub(
+            r"^@(?:[^\r\n]*?\([0-9]+\)|[0-9]+)(?:\s+|$)", "", argument, count=1
+        )
+    if not argument:
+        return 0, default_count
+    match = re.fullmatch(r"([0-9]+)(?:\s*~\s*([0-9]+))?", argument)
+    if match:
+        start = int(match[1])
+        end = int(match[2]) if match[2] else start
+        if 1 <= start <= end:
+            return start - 1, end - start + 1
+    raise ValueError("序号从 1 开始，请输入单个序号或正序范围，例如 2 或 1~3")
 
 
 async def download_file(url: str) -> bytes | None:

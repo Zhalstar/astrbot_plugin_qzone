@@ -10,13 +10,13 @@ from astrbot.core.platform.sources.aiocqhttp.aiocqhttp_message_event import (
 
 from .config import PluginConfig
 from .model import Post
-from .renderer import BuiltinQzoneCardRenderer
+from .renderer import QzoneCardRenderer
 
 
 class Sender:
     def __init__(self, config: PluginConfig):
         self.cfg = config
-        self.renderer = BuiltinQzoneCardRenderer(config)
+        self.renderer = QzoneCardRenderer(config)
 
     async def _post_to_seg(self, post: Post) -> BaseMessageComponent:
         image_path = await self.renderer.render_post(post)
@@ -48,24 +48,12 @@ class Sender:
     async def _send_to_manage_group(self, client: CQHttp, obmsg: list[dict]) -> bool:
         try:
             await client.send_group_msg(
-                group_id=int(self.cfg.manage_group), message=obmsg
+                group_id=int(self.cfg.display.manage_group), message=obmsg
             )
             return True
         except Exception as e:
             logger.error(f"无法反馈管理群：{e}")
             return False
-
-    async def _send_to_user(self, client: CQHttp, user_id: int, obmsg: list[dict]):
-        try:
-            await client.send_private_msg(user_id=int(user_id), message=obmsg)
-        except Exception as e:
-            logger.error(f"无法通知用户{user_id}：{e}")
-
-    async def _send_to_group(self, client: CQHttp, group_id: int, obmsg: list[dict]):
-        try:
-            await client.send_group_msg(group_id=int(group_id), message=obmsg)
-        except Exception as e:
-            logger.error(f"无法通知群聊{group_id}：{e}")
 
     async def send_admin_post(
         self,
@@ -73,8 +61,19 @@ class Sender:
         *,
         client: CQHttp | None = None,
         message: str = "",
+        use_manage_group: bool = True,
     ):
-        """通知管理群或管理员"""
+        """Send a post to the management group or directly to administrators.
+
+        Args:
+            post: Post to include in the notification.
+            client: OneBot client to send with, defaulting to the bound client.
+            message: Text to send with the post.
+            use_manage_group: Whether to try the configured management group first.
+        """
+        manage_group = use_manage_group and self.cfg.display.manage_group
+        if not manage_group and not self.cfg.admins_id:
+            return
         client = client or self.cfg.client
         if not client:
             logger.error("缺少客户端，无法发送消息")
@@ -89,36 +88,10 @@ class Sender:
         obmsg = await AiocqhttpMessageEvent._parse_onebot_json(MessageChain(chain))
 
         succ = False
-        if self.cfg.manage_group:
+        if manage_group:
             succ = await self._send_to_manage_group(client, obmsg)
         if not succ and self.cfg.admins_id:
             await self._send_to_admins(client, obmsg)
-
-    async def send_user_post(
-        self,
-        post: Post,
-        *,
-        client: CQHttp | None = None,
-        message: str = "",
-    ):
-        """通知投稿者"""
-        client = client or self.cfg.client
-        if not client:
-            logger.error("缺少客户端，无法发送消息")
-            return
-
-        chain = []
-        if message:
-            chain.append(Plain(message))
-        post_seg = await self._post_to_seg(post)
-        chain.append(post_seg)
-
-        obmsg = await AiocqhttpMessageEvent._parse_onebot_json(MessageChain(chain))
-
-        if post.gin:
-            await self._send_to_group(client, post.gin, obmsg)
-        elif post.uin:
-            await self._send_to_user(client, post.uin, obmsg)
 
     async def send_post(
         self,
@@ -126,12 +99,7 @@ class Sender:
         post: Post,
         *,
         message: str = "",
-        send_admin: bool = False,
     ):
-        if send_admin and self.cfg.admin_id:
-            event.message_obj.group_id = None  # type: ignore
-            event.message_obj.sender.user_id = self.cfg.admin_id
-
         chain = []
 
         if message:
@@ -140,6 +108,21 @@ class Sender:
         chain.append(await self._post_to_seg(post))
 
         await event.send(event.chain_result(chain))
+
+    async def send_posts(self, event: AstrMessageEvent, posts: list[Post]) -> None:
+        """Send the complete selection batch in one message.
+
+        Args:
+            event: Event that requested the posts.
+            posts: Posts in display order.
+        """
+        chain: list[BaseMessageComponent] = []
+        for post in posts:
+            segment = await self._post_to_seg(post)
+            if chain and isinstance(chain[-1], Plain) and isinstance(segment, Plain):
+                segment.text = f"\n\n{segment.text}"
+            chain.append(segment)
+        await self._send_chain(event, *chain)
 
     async def send_msg(
         self,

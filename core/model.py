@@ -47,8 +47,9 @@ class Comment(BaseModel):
     content: str
     create_time: int
     create_time_str: str = ""
-    tid: int = 0
-    parent_tid: int | None = None  # 为 None 表示主评论
+    tid: int | str | None = None
+    parent_tid: int | str | None = None
+    parent_uin: int | None = None
     source_name: str = ""
     source_url: str = ""
 
@@ -64,7 +65,9 @@ class Comment(BaseModel):
 
     # ------------------- 工厂方法 -------------------
     @staticmethod
-    def from_raw(raw: dict, parent_tid: int | None = None) -> "Comment":  # noqa: UP037
+    def from_raw(
+        raw: dict, parent_tid: int | str | None = None, parent_uin: int | None = None
+    ) -> "Comment":  # noqa: UP037
         """单条 dict → Comment（内部使用）"""
         return Comment(
             uin=int(raw.get("uin") or 0),
@@ -72,8 +75,9 @@ class Comment(BaseModel):
             content=raw.get("content") or "",
             create_time=int(raw.get("create_time") or 0),
             create_time_str=raw.get("createTime2") or "",
-            tid=int(raw.get("tid") or 0),
+            tid=raw.get("tid") if raw.get("tid") != "" else None,
             parent_tid=parent_tid,
+            parent_uin=parent_uin,
             source_name=raw.get("source_name") or "",
             source_url=raw.get("source_url") or "",
         )
@@ -84,16 +88,18 @@ class Comment(BaseModel):
         res: list["Comment"] = []  # noqa: UP037
         for main in comment_list:
             # 主评论
-            main_tid = int(main.get("tid") or 0)
-            res.append(Comment.from_raw(main, parent_tid=None))
+            parent = Comment.from_raw(main)
+            res.append(parent)
             # 楼中楼
             for sub in main.get("list_3") or []:
-                res.append(Comment.from_raw(sub, parent_tid=main_tid))
+                res.append(
+                    Comment.from_raw(sub, parent_tid=parent.tid, parent_uin=parent.uin)
+                )
         return res
 
     # ------------------- 方便打印 / debug -------------------
     def __str__(self) -> str:
-        flag = "└─↩" if self.parent_tid else "●"
+        flag = "└─↩" if self.parent_tid is not None else "●"
         return f"{flag} {self.nickname}({self.uin}): {self.plain_content}"
 
     def pretty(self, indent: int = 0) -> str:
@@ -103,10 +109,8 @@ class Comment(BaseModel):
 
 
 class Post(pydantic.BaseModel):
-    """稿件"""
+    """Content and metadata for a QQ Space post."""
 
-    id: int | None = None
-    """稿件ID"""
     tid: str | None = None
     """QQ给定的说说ID"""
     uin: int = 0
@@ -115,18 +119,12 @@ class Post(pydantic.BaseModel):
     """用户昵称"""
     avatar_url: str | None = None
     """用户头像地址"""
-    gin: int = 0
-    """群聊ID"""
     text: str = ""
     """文本内容"""
     images: list[str] = pydantic.Field(default_factory=list)
     """图片列表"""
     videos: list[str] = pydantic.Field(default_factory=list)
     """视频列表"""
-    anon: bool = False
-    """是否匿名"""
-    status: str = "approved"
-    """状态"""
     create_time: int = pydantic.Field(
         default_factory=lambda: int(datetime.now().timestamp())
     )
@@ -143,16 +141,17 @@ class Post(pydantic.BaseModel):
 
     @property
     def show_name(self):
-        if self.anon:
-            return "匿名者"
         return extract_and_replace_nickname(self.name)
 
+    @property
+    def reference(self) -> str:
+        """Return the owner and remote ID of a published post."""
+        return f"{self.uin}:{self.tid}" if self.uin and self.tid else ""
+
     def to_str(self) -> str:
-        """把稿件信息整理成易读文本"""
-        is_pending = self.status == "pending"
-        lines = [
-            f"### 【{self.id}】{self.name}{'投稿' if is_pending else '发布'}于{datetime.fromtimestamp(self.create_time).strftime('%Y-%m-%d %H:%M')}"
-        ]
+        """Format post content for the plain-text preview."""
+        created_at = datetime.fromtimestamp(self.create_time).strftime("%Y-%m-%d %H:%M")
+        lines = [f"### {self.name or '说说'} · {created_at}"]
         if self.text:
             lines.append(f"\n\n{remove_em_tags(self.text)}\n\n")
         if self.rt_con:
@@ -169,10 +168,6 @@ class Post(pydantic.BaseModel):
                 lines.append(
                     f"- **{remove_em_tags(comment.nickname)}**: {remove_em_tags(extract_and_replace_nickname(comment.content))}"
                 )
-        if is_pending:
-            name = "匿名者" if self.anon else f"{self.name}({self.uin})"
-            lines.append(f"\n\n备注：稿件#{self.id}待审核, 投稿来自{name}")
-
         return "\n".join(lines)
 
     def update(self, **kwargs):
