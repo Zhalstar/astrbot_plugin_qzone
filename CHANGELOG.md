@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v3.3.0
 
 * 新增可选的 OneBot QQ 空间后端，支持 SnowLuma 的扩展 action。默认继续使用网页接口。
 
