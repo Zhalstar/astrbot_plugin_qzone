@@ -2,6 +2,7 @@ import copy
 import random
 import re
 from datetime import datetime, timedelta
+from inspect import signature
 from typing import Any
 
 from astrbot.api import logger
@@ -184,11 +185,6 @@ class LLMAction:
         logger.warning(f"候选会话在指定日期内均无聊天记录：{tried}")
         return "", [], tried
 
-    def _get_provider_settings(self, umo: str) -> dict[str, Any]:
-        cfg = self.context.get_config(umo)
-        provider_settings = cfg.get("provider_settings", {})
-        return provider_settings if isinstance(provider_settings, dict) else {}
-
     def _get_provider(self, provider_id: str, umo: str | None) -> Provider | None:
         provider = self.context.get_provider_by_id(provider_id) if provider_id else None
         if isinstance(provider, Provider):
@@ -220,36 +216,55 @@ class LLMAction:
         try:
             manager = self.context.persona_manager
             if umo:
-                conversation_persona_id = None
-                conversations = self.context.conversation_manager
-                cid = await conversations.get_curr_conversation_id(umo)
-                if cid and (
-                    conversation := await conversations.get_conversation(umo, cid)
-                ):
-                    conversation_persona_id = conversation.persona_id
-
-                persona_id, persona, _, _ = await manager.resolve_selected_persona(
-                    umo=umo,
-                    conversation_persona_id=conversation_persona_id,
-                    platform_name=self.cfg.platform_name,
-                    provider_settings=self._get_provider_settings(umo),
-                )
-                if not persona and persona_id and persona_id != "[%None]":
-                    persona = manager.get_persona_v3_by_id(persona_id)
+                resolve_persona = manager.resolve_selected_persona
+                if "conversation_persona_id" in signature(resolve_persona).parameters:
+                    conversations = self.context.conversation_manager
+                    cid = await conversations.get_curr_conversation_id(umo)
+                    conversation = (
+                        await conversations.get_conversation(umo, cid) if cid else None
+                    )
+                    persona_id, persona, _, _ = await resolve_persona(
+                        umo=umo,
+                        platform_name=self.cfg.platform_name,
+                        conversation_persona_id=(
+                            conversation.persona_id if conversation else None
+                        ),
+                        provider_settings=self.context.get_config(umo).get(
+                            "provider_settings", {}
+                        ),
+                    )
+                    if not persona and persona_id != "[%None]":
+                        persona = manager.get_persona_v3_by_id(persona_id)
+                else:
+                    persona_id, persona, _ = await resolve_persona(
+                        umo=umo,
+                        platform_name=self.cfg.platform_name,
+                    )
             else:
-                # Local Runner stores its persona ID in a nested settings object.
-                runner = self.context.get_config().get("agent_runner", {})
-                settings = runner.get("config", {})
-                if runner.get("runner_type") == "local":
-                    settings = settings.get("persona", {})
-                persona_id = settings.get("persona_id")
+                config = self.context.get_config()
+                if "agent" in config:
+                    runner = config["agent"]
+                    settings = runner.get("config", {})
+                    if runner.get("runtime") == "astrbot":
+                        settings = settings.get("persona", {})
+                    persona_id = settings.get("persona_id", "default")
+                elif "agent_runner" in config:
+                    runner = config["agent_runner"]
+                    settings = runner.get("config", {})
+                    if runner.get("runner_type") == "local":
+                        settings = settings.get("persona", {})
+                    persona_id = settings.get("persona_id", "default")
+                else:
+                    persona_id = config.get("provider_settings", {}).get(
+                        "default_personality", "default"
+                    )
                 persona = (
                     manager.get_persona_v3_by_id(persona_id)
-                    if persona_id and persona_id != "[%None]"
+                    if persona_id != "[%None]"
                     else None
                 )
 
-            if not persona:
+            if not persona or persona_id == "[%None]":
                 return "", []
 
             persona_prompt = str(persona.get("prompt") or "").strip()
