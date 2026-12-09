@@ -102,6 +102,8 @@ class QzonePlugin(Star):
     @filter.platform_adapter_type(filter.PlatformAdapterType.AIOCQHTTP)
     async def prob_read_feed(self, event: AiocqhttpMessageEvent):
         """监听消息"""
+        if not isinstance(event, AiocqhttpMessageEvent):
+            return
         self.service.bind_client(event.bot)
         sender_id = event.get_sender_id()
         if (
