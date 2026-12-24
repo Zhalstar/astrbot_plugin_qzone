@@ -149,13 +149,19 @@
             "read_prob": {
                 "description": "聊天时触发评说说的概率",
                 "type": "float",
-                "hint": "用户在群聊、私聊时, Bot会随机评论说说。推荐设得非常小",
+                "hint": "默认仅群聊消息按概率触发随机评论说说，私聊需开启 allow_private（允许私聊触发读说说）才会触发。推荐设得非常小",
                 "slider": {
                     "min": 0,
                     "max": 1,
                     "step": 0.0001
                 },
                 "default": 0.001
+            },
+            "allow_private": {
+                "description": "允许私聊触发读说说",
+                "type": "bool",
+                "hint": "开启后，私聊消息也会按概率触发随机读说说与评论；关闭时仅群聊触发。",
+                "default": false
             },
             "ignore_users": {
                 "description": "随机评论时跳过的用户",
@@ -192,7 +198,7 @@
             "reply_prompt": {
                 "description": "回复评论用的专属提示词",
                 "type": "text",
-                "hint": "生成回评时的任务要求，和 AstrBot 人格一起使用。支持 {current_time} 和 {scene}。",
+                "hint": "这条帖子收到了一条评论，请回复此条评论, 不要解释、不做自我描述、不分选项",
                 "default": "这条帖子收到了一条评论，请回复此条评论, 不要解释、不做自我描述、不分选项"
             }
         }

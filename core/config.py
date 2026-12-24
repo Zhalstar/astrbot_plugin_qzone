@@ -96,6 +96,7 @@ class PublishConfig(ConfigNode):
 class CommentConfig(ConfigNode):
     comment_cron: str
     read_prob: float
+    allow_private: bool
     ignore_users: list[str]
     like_when_comment: bool
     comment_provider_id: str
