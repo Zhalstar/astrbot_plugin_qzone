@@ -1,5 +1,10 @@
 # Changelog
 
+## v3.3.3
+
+* 评论或回复说说成功后，将评论内容和目标说说标识保存到插件数据目录；后续 QQ 会话的 LLM 请求会附带机器人近期在 QQ 空间发表的评论，可回答自己此前评论了什么。
+* 生成新评论时会参考该说说下机器人已发表的评论，避免重复表达；自动评论筛选也会跳过持久化记录中已评论过的说说。
+
 ## v3.3.2
 
 * Ignore non-aiocqhttp events in the automatic feed-reading handler to prevent `AgentWakeupEvent` errors.

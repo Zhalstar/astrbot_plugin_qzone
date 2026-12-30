@@ -1,6 +1,7 @@
 import copy
 import random
 import re
+from collections.abc import Sequence
 from datetime import datetime, timedelta
 from inspect import signature
 from typing import Any
@@ -397,9 +398,19 @@ class LLMAction:
             raise ValueError(f"LLM 调用失败：{e}")
 
     async def generate_comment(
-        self, post: Post, *, umo: str | None = None
+        self,
+        post: Post,
+        *,
+        umo: str | None = None,
+        previous_comments: Sequence[str] | None = None,
     ) -> str | None:
-        """根据帖子内容生成评论"""
+        """Generate a comment, optionally aware of earlier comments on the post.
+
+        Args:
+            post: Post to comment on.
+            umo: Optional session identifier used to select the provider and persona.
+            previous_comments: Comments this account already published on the post.
+        """
         provider = self._get_provider(self.cfg.comment.comment_provider_id, umo)
         if not isinstance(provider, Provider):
             logger.error("未配置用于文本生成任务的 LLM 提供商")
@@ -410,6 +421,18 @@ class LLMAction:
                 content += f"\n[转发]\n{post.rt_con}"
 
             prompt = f"\n[帖子内容]：\n{content}"
+            history = [
+                item.strip()
+                for item in previous_comments or ()
+                if item and item.strip()
+            ]
+            if history:
+                history_lines = "\n".join(f"- {item}" for item in history)
+                prompt += (
+                    "\n\n[你此前已在该说说下发表过的评论]：\n"
+                    f"{history_lines}\n"
+                    "请勿重复上述评论的内容和表达。"
+                )
             task_prompt, has_time = self._build_task_prompt(
                 SCENE_COMMENT, self.cfg.comment.comment_prompt
             )

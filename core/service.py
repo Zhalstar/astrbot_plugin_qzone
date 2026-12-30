@@ -9,15 +9,22 @@ from .api import create_qzone_backend
 from .config import PluginConfig
 from .llm_action import LLMAction
 from .model import Comment, Post
+from .self_comments import SelfCommentMemory
 
 
 class QzoneService:
     """Coordinate QQ Space operations across the plugin's entry points."""
 
-    def __init__(self, config: PluginConfig, llm: LLMAction):
+    def __init__(
+        self,
+        config: PluginConfig,
+        llm: LLMAction,
+        memory: SelfCommentMemory | None = None,
+    ):
         self.cfg = config
         self.backend = create_qzone_backend(config)
         self.llm = llm
+        self.memory = memory or SelfCommentMemory(config)
         self._recent_comments: dict[tuple[int, str], None] = {}
         self._commenting: set[tuple[int, str]] = set()
 
@@ -144,6 +151,7 @@ class QzoneService:
             and (uin, post.reference) not in self._recent_comments
             and (uin, post.reference) not in self._commenting
             and not self._has_comment_from_uin(post, uin)
+            and not self.memory.has_commented(post.reference, uin)
         ]
         # Feed previews can omit earlier comments even when the preview is nonempty.
         if not with_detail:
@@ -205,7 +213,20 @@ class QzoneService:
         try:
             manual = content is not None
             if content is None:
-                content = await self.llm.generate_comment(post, umo=umo)
+                previous_comments = [
+                    comment.content
+                    for comment in post.comments
+                    if comment.uin == uin and comment.content.strip()
+                ]
+                previous_comments.extend(
+                    record.content
+                    for record in self.memory.for_post(post.reference, uin)
+                )
+                content = await self.llm.generate_comment(
+                    post,
+                    umo=umo,
+                    previous_comments=list(dict.fromkeys(previous_comments)),
+                )
             if not content or not content.strip():
                 raise ValueError("评论内容不能为空" if manual else "生成评论内容为空")
 
@@ -227,6 +248,7 @@ class QzoneService:
                 tid=comment_id if comment_id != "" else None,
             )
             post.comments.append(comment)
+            self.memory.record(post, comment, umo=umo)
             logger.info("Commented on QQ Space post %s", post.reference)
             liked = (
                 like
@@ -322,6 +344,7 @@ class QzoneService:
             parent_uin=reply_target.uin,
         )
         post.comments.append(reply)
+        self.memory.record(post, reply, umo=umo, kind="reply")
         return reply
 
     async def generate_and_publish(

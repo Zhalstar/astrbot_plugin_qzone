@@ -5,6 +5,7 @@ from urllib.parse import urlsplit
 
 from astrbot.api import logger
 from astrbot.api.event import filter
+from astrbot.api.provider import ProviderRequest
 from astrbot.api.star import Context, Star
 from astrbot.core import AstrBotConfig
 from astrbot.core.platform.sources.aiocqhttp.aiocqhttp_message_event import (
@@ -53,6 +54,25 @@ class QzonePlugin(Star):
             await self.scheduled_tasks.stop()
         finally:
             await self.service.close()
+
+    @filter.platform_adapter_type(filter.PlatformAdapterType.AIOCQHTTP)
+    @filter.on_llm_request()
+    async def inject_comment_memory(
+        self, event: AiocqhttpMessageEvent, req: ProviderRequest
+    ) -> None:
+        """Let the chat model recall comments this plugin published.
+
+        Args:
+            event: Incoming message that triggered the LLM request.
+            req: Provider request whose system prompt receives the record.
+        """
+        if not isinstance(event, AiocqhttpMessageEvent):
+            return
+        block = self.service.memory.context_block()
+        if not block:
+            return
+        base = (req.system_prompt or "").rstrip()
+        req.system_prompt = f"{base}\n\n{block}" if base else block
 
     async def _get_posts(
         self,
